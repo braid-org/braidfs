@@ -338,15 +338,8 @@ async function trash_file(fullpath, path) {
 async function log_error(text) {
     console.log(`LOGGING ERROR: ${text}`)
 
-    var x = await braid_text.get('.braidfs/errors', {}),
-        len = [...x.body].length
     await braid_text.put('.braidfs/errors', {
-        parents: x.version,
-        patches: [{
-            unit: 'text',
-            range: `[${len}:${len}]`,
-            content: `${text}\n`
-        }]
+        patches: [{ unit: 'text', range: `[-0:-0]`, content: `${text}\n` }]
     })
 }
 
