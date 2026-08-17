@@ -1321,9 +1321,15 @@ async function fetch_http2(url, options = {}) {
 
     if (!fetch_http2.undici) {
         fetch_http2.undici = require('undici')
+
+        // tls.connect() builds a fresh SSL_CTX unless handed one.  Each holds
+        // ~17kB of malloc behind a ~400 byte JS object, so nothing pressures
+        // the collector while a reconnect loop accumulates them.
+        var secureContext = require('tls').createSecureContext()
+
         var makeAgent = (insecure) => new fetch_http2.undici.Agent({
             allowH2: true,
-            connect: { rejectUnauthorized: !insecure },
+            connect: { rejectUnauthorized: !insecure, secureContext },
         })
         fetch_http2.agent = makeAgent(false)
         fetch_http2.insecureAgent = makeAgent(true)

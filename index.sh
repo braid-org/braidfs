@@ -93,5 +93,6 @@ else
     done
     SCRIPT_DIR="$( cd -P "$( dirname "$SOURCE" )" && pwd )"
 
-    node --max-old-space-size=8192 "$SCRIPT_DIR/index.js" "$@"
+    node "$SCRIPT_DIR/index.js" "$@"
+    # node --max-old-space-size=8192 "$SCRIPT_DIR/index.js" "$@"
 fi
