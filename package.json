@@ -8,7 +8,7 @@
   "dependencies": {
     "braid-blob": "~0.0.89",
     "braid-http": "~1.4.6",
-    "braid-text": "~0.6.3",
+    "braid-text": "~0.6.4",
     "chokidar": "^4.0.3",
     "undici": "^7.18.2"
   },

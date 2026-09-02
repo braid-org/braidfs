@@ -402,7 +402,9 @@ async function scan_files() {
         var mem = process.memoryUsage()
         var heapMB = (mem.heapUsed / 1024 / 1024).toFixed(1)
         var rssMB = (mem.rss / 1024 / 1024).toFixed(1)
-        console.log(`scan files.. ${timestamp}.  ${Date.now() - st}ms  [${heapMB} MB heap, ${rssMB} MB RSS]`)
+        console.log(`scan files.. ${timestamp}.  ${Date.now() - st}ms  `
+                    + `[${heapMB} MB heap, ${rssMB} MB RSS]  `
+                    + `[${connection_summary()}]`)
     }
     scan_files.running = false
 
@@ -1144,7 +1146,7 @@ function sync_url(url) {
                     do_investigating_disconnects_log(url, `sync.on_disconnect`)
                     self.investigating_disconnects_thinks_connected = false
 
-                    console.log(`disconnected from ${url} with error: ${e}`)
+                    console.log(`disconnected from ${url} with error: ${describe_error(e)}`)
                     return reconnect_rate_limiter.on_diss(url)
                 }
             })
@@ -1309,6 +1311,35 @@ function ReconnectRateLimiter(wait_time) {
     return self
 }
 
+// One line describing which urls the rate limiter believes are online, and
+// which hosts the missing ones belong to.  A url that is waiting on a server
+// that accepted the request and never answered holds no ticket and appears in
+// no connection set, so it is only visible as the gap between the two.
+function connection_summary() {
+    var online = new Set()
+    for (var urls of reconnect_rate_limiter.conns.values())
+        for (var url of urls) online.add(url)
+
+    // Two config entries can normalize to the same url, so the wanted set is
+    // built before counting, to keep it comparable with the online count.
+    var wanted = new Set(Object.entries(config?.sync ?? {})
+        .filter(([url, syncing]) => syncing && url.match(/^https?:\/\//))
+        .map(([url]) => normalize_url(url)))
+
+    var offline_per_host = new Map()
+    for (var url of wanted) {
+        if (online.has(url)) continue
+        var hostname = new URL(url).host
+        offline_per_host.set(hostname, (offline_per_host.get(hostname) ?? 0) + 1)
+    }
+
+    var offline = [...offline_per_host]
+        .sort((a, b) => b[1] - a[1])
+        .map(([hostname, count]) => `${hostname} x${count}`)
+    return `${online.size} online`
+        + (offline.length ? `, offline: ${offline.join(', ')}` : '')
+}
+
 // Undici-based fetch with HTTP/2 support for HTTPS,
 // falls back to built-in fetch for HTTP (faster, no Agent overhead)
 // Timeout defaults: connect.timeout=10s,
@@ -1356,6 +1387,18 @@ async function fetch_http2(url, options = {}) {
 
 function normalize_url(url) {
     return url.replace(/(\/index)*\/?$/, '')
+}
+
+// fetch() reports every network failure as "TypeError: fetch failed" and hangs
+// the real diagnosis off .cause, sometimes several links down.  The length cap
+// stops a cause cycle from spinning here.
+function describe_error(e) {
+    var chain = [`${e}`]
+    while (e?.cause && chain.length < 5) {
+        e = e.cause
+        chain.push(`${e}`)
+    }
+    return chain.join(' <- ')
 }
 
 async function is_dir(p) {
