@@ -7,10 +7,9 @@
   "homepage": "https://braid.org",
   "dependencies": {
     "braid-blob": "~0.0.89",
-    "braid-http": "~1.4.6",
+    "braid-http": "~1.4.12",
     "braid-text": "~0.6.4",
-    "chokidar": "^4.0.3",
-    "undici": "^7.18.2"
+    "chokidar": "^4.0.3"
   },
   "bin": {
     "braidfs": "./index.sh"

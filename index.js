@@ -17,10 +17,6 @@ function is_binary(filename) {
     return binaryExtensions.includes(require('path').extname(filename).toLowerCase());
 }
 
-braid_fetch.set_fetch(fetch_http2)
-braid_text.braid_fetch.set_fetch(fetch_http2)
-braid_blob.braid_fetch.set_fetch(fetch_http2)
-
 var sync_base = `${require('os').homedir()}/http`
 // Check for --sync-base argument (hidden for testing)
 var argv = process.argv.slice(2)
@@ -1339,49 +1335,6 @@ function connection_summary() {
     return `${online.size} online`
         + (offline.length ? `, offline: ${offline.join(', ')}` : '')
 }
-
-// Undici-based fetch with HTTP/2 support for HTTPS,
-// falls back to built-in fetch for HTTP (faster, no Agent overhead)
-// Timeout defaults: connect.timeout=10s,
-//                   headersTimeout=5min, bodyTimeout=5min,
-//                   keepAliveTimeout=4s, keepAliveMaxTimeout=10min
-async function fetch_http2(url, options = {}) {
-    // Use built-in fetch for HTTP (faster, no need for HTTP/2)
-    if (new URL(url).protocol !== 'https:')
-        return fetch(url, options)
-
-    if (!fetch_http2.undici) {
-        fetch_http2.undici = require('undici')
-
-        // tls.connect() builds a fresh SSL_CTX unless handed one.  Each holds
-        // ~17kB of malloc behind a ~400 byte JS object, so nothing pressures
-        // the collector while a reconnect loop accumulates them.
-        var secureContext = require('tls').createSecureContext()
-
-        var makeAgent = (insecure) => new fetch_http2.undici.Agent({
-            allowH2: true,
-            connect: { rejectUnauthorized: !insecure, secureContext },
-        })
-        fetch_http2.agent = makeAgent(false)
-        fetch_http2.insecureAgent = makeAgent(true)
-    }
-
-    // Workaround: undici HTTP/2 can hang with empty body on some servers
-    // See https://github.com/nodejs/undici/issues/2589
-    var body = options.body
-    if (body?.length === 0) body = undefined
-
-    return fetch_http2.undici.fetch(url, {
-        method: options.method || 'GET',
-        headers: options.headers,
-        body,
-        signal: options.signal,
-        dispatcher: options.rejectUnauthorized === false
-            ? fetch_http2.insecureAgent
-            : fetch_http2.agent,
-    })
-}
-
 
 ////////////////////////////////
 
