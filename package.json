@@ -1,14 +1,14 @@
 {
   "name": "braidfs",
-  "version": "0.0.167",
+  "version": "0.0.168",
   "description": "braid technology synchronizing files and webpages",
   "author": "Braid Working Group",
   "repository": "braid-org/braidfs",
   "homepage": "https://braid.org",
   "dependencies": {
-    "braid-blob": "~0.0.89",
+    "braid-blob": "~0.0.90",
     "braid-http": "~1.4.12",
-    "braid-text": "~0.6.4",
+    "braid-text": "~0.6.5",
     "chokidar": "^4.0.3"
   },
   "bin": {
