@@ -167,6 +167,7 @@ These are the options:
     - Log into the website with a browser
     - Open the Javascript console and run `document.cookie`
     - That's your cookie.  Copy paste it into  your config file.
+- `peerid`: A unique id for your computer.  Each version you generate will be `<peerid>-<counter>`.  Defaults to a random string per synced resource.
 - `port`: The port number for the internal daemon (default: 45678)
 
 This config file live-updates, too.  Changes are automatically detected and

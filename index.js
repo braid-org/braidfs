@@ -585,6 +585,7 @@ function sync_url(url) {
             } catch (e) {}
             if (self.ac.signal.aborted) return
 
+            if (config.peerid) self.peer = config.peerid
             if (!self.peer) self.peer = Math.random().toString(36).slice(2)
         })
         if (self.ac.signal.aborted) return
@@ -823,12 +824,8 @@ function sync_url(url) {
                 !({
                     version: file_last_version,
                     digest: file_last_digest,
-
-                    // DEBUGGING HACK ID: L04LPFHQ1M -- INVESTIGATING DISCONNECTS
-                    // create new peer to eliminate this as a potential issue for now:
-                    // peer: self.peer,
-                    // local_edit_counter: self.local_edit_counter,
-
+                    peer: self.peer,
+                    local_edit_counter: self.local_edit_counter,
                     fork_point: old_meta_fork_point
                 } = Array.isArray(meta) ? { version: meta } : meta)
 
@@ -873,6 +870,14 @@ function sync_url(url) {
             }
         })
         if (self.ac.signal.aborted) return
+
+        // use the peer id from the config, if it has one, continuing its
+        // count of edits to this url
+        if (config.peerid && self.peer !== config.peerid) {
+            self.peer = config.peerid
+            self.local_edit_counter = await wait_on(next_edit_counter(url, self.peer))
+            if (self.ac.signal.aborted) return
+        }
 
         // DEBUGGING HACK ID: L04LPFHQ1M -- INVESTIGATING DISCONNECTS
         do_investigating_disconnects_log(url, 'after within_fiber')
@@ -1337,6 +1342,20 @@ function cookie_for(url, in_config = config) {
     var cookies = in_config?.cookies ?? {},
         { origin, host, hostname } = new URL(url)
     return cookies[origin] ?? cookies[host] ?? cookies[hostname]
+}
+
+// find where a peer's count of edits to a url continues: one past the last
+// edit of its that the url's history has, or 0 if it has none.  a version id
+// is the peer and its count, so the count must never repeat.
+async function next_edit_counter(url, peer) {
+    // load the url's history, by reading its text at its current version
+    var { version } = await braid_text.get(url, { full_response: true })
+    await braid_text.get(url, { version })
+
+    // then walk the peer's runs of edits in it, from the first
+    var doc = (await braid_text.get_resource(url)).dt.doc, next = 0, run
+    while (run = doc.knownSeqSpan(peer, next, next)) next = run[1] + 1
+    return next
 }
 
 function normalize_url(url) {
