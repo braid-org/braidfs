@@ -159,6 +159,9 @@ The config file lives at `~/http/.braidfs/config`.  It looks like this:
 These are the options:
 - `sync`: A set of URLs to synchronize.  Each one maps to `true`.
 - `cookies`: Braidfs will use these cookie when connecting to the domains.
+  - Key each cookie by a domain (`example.com`), a domain and port
+    (`localhost:3000`), or a scheme, domain and port
+    (`http://localhost:3000`).  The most exact key that matches a URL wins.
   - Put your login session cookies here.
   - To find your cookie for a website:
     - Log into the website with a browser

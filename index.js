@@ -266,21 +266,13 @@ async function main() {
                     for (let sync_entry of Object.entries(config.sync))
                         if (sync_entry[1]) sync_url(sync_entry[0])
 
-                    // if any auth stuff has changed,
-                    // have the appropriate connections reconnect
-                    let changed = new Set()
-                    // any old domains no longer exist?
-                    for (let domain of Object.keys(prev.cookies ?? {}))
-                        if (!config.cookies?.[domain]) changed.add(domain)
-                    // any new domains not like the old?
-                    for (let [domain, v] of Object.entries(config.cookies ?? {}))
-                        if (!prev.cookies?.[domain]
-                            || JSON.stringify(prev.cookies[domain]) !== JSON.stringify(v))
-                            changed.add(domain)
-                    // ok, have every domain which has changed reconnect
-                    for (let [path, sync] of Object.entries(sync_url.cache))
-                        if (changed.has(path.split(/\//)[0].split(/:/)[0]))
-                            (await sync).reconnect?.()
+                    // if any url's cookie has changed, have it reconnect
+                    for (let sync of Object.values(sync_url.cache)) {
+                        let self = await sync
+                        if (self?.url?.match(/^https?:\/\//)
+                            && cookie_for(self.url, prev) !== cookie_for(self.url, config))
+                            self.reconnect?.()
+                    }
                 } catch (e) {
                     if (config !== '') console.log(`warning: config file is currently invalid.`)
                     return
@@ -540,7 +532,7 @@ function sync_url(url) {
                         headers: {
                             // in case it supports dt, so it doesn't give us "simpleton"
                             'Merge-Type': 'dt',
-                            Cookie: config.cookies?.[new URL(url).hostname] || undefined
+                            Cookie: cookie_for(url) || undefined
                         }
                     })
                     if (self.ac.signal.aborted) return
@@ -697,7 +689,7 @@ function sync_url(url) {
                 signal: ac.signal,
                 peer: self.peer,
                 headers: {
-                    ...(x => x && { Cookie: x })(config.cookies?.[new URL(url).hostname])
+                    ...(x => x && { Cookie: x })(cookie_for(url))
                 },
                 on_pre_connect: () => reconnect_rate_limiter.get_turn(url),
                 on_res: async res => {
@@ -1110,7 +1102,7 @@ function sync_url(url) {
                 peer: self.peer,
                 headers: {
                     'Content-Type': 'text/plain',
-                    ...(x => x && { Cookie: x })(config.cookies?.[new URL(url).hostname])
+                    ...(x => x && { Cookie: x })(cookie_for(url))
                 },
                 on_pre_connect: () => {
                     // DEBUGGING HACK ID: L04LPFHQ1M -- INVESTIGATING DISCONNECTS
@@ -1337,6 +1329,15 @@ function connection_summary() {
 }
 
 ////////////////////////////////
+
+// find the cookie for a url in the config.  it can be keyed by the url's
+// origin (http://localhost:3000), its host (localhost:3000), or just its
+// hostname (localhost), and the most exact key wins.
+function cookie_for(url, in_config = config) {
+    var cookies = in_config?.cookies ?? {},
+        { origin, host, hostname } = new URL(url)
+    return cookies[origin] ?? cookies[host] ?? cookies[hostname]
+}
 
 function normalize_url(url) {
     return url.replace(/(\/index)*\/?$/, '')
