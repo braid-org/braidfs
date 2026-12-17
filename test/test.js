@@ -260,6 +260,22 @@ void (async () => {
     var serverContent = await response.text();
     if (newContent !== serverContent) return fail('server z content not what we wanted')
 
+    // Save z the way Emacs saves a file: empty it, then write the new text a
+    // moment later.  The server must never get the empty file.
+    var server_got_empty_file = false
+    var watch_server = setInterval(async () => {
+        if (await braid_text.get('/z') === '') server_got_empty_file = true
+    }, 1)
+    var savedContent = 'This document was saved the way Emacs saves.'
+    var fd = fs.openSync(zFilePath, 'w')
+    await new Promise(resolve => setTimeout(resolve, 5))
+    fs.writeSync(fd, savedContent)
+    fs.closeSync(fd)
+    await until(async () => await braid_text.get('/z') === savedContent)
+    clearInterval(watch_server)
+    if (await braid_text.get('/z') !== savedContent) return fail('server z content not what Emacs saved')
+    if (server_got_empty_file) return fail('server got z while it was empty')
+
     // Try syncing a blob
     spawnNodeScript(['sync', `http://localhost:${config.braid_text_port}/blobs/z`]);
     await new Promise(resolve => setTimeout(resolve, 100));

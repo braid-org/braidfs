@@ -76,6 +76,11 @@ try {
     atomic_write_sync(braidfs_config_file, JSON.stringify(config, null, 4), temp_folder)
 }
 
+// Wait for a file to settle for 50ms before publishing a version of it.
+// Programs often save a file in more than one step: Emacs, for one,
+// empties the file and then writes the new text a millisecond later.
+var file_settle_ms = 50
+
 var reconnect_rate_limiter = new ReconnectRateLimiter(config.reconnect_delay_ms ?? 3000)
 if (config.reconnect_delay_ms) {
     braid_fetch.reconnect_delay_ms = config.reconnect_delay_ms
@@ -930,12 +935,29 @@ function sync_url(url) {
                             catch (e) { }
                         if (self.ac.signal.aborted) return
 
-                        let text = await wait_on(require('fs').promises.readFile(
-                            fullpath, { encoding: 'utf8' }))
-                        if (self.ac.signal.aborted) return
-
+                        // Read the file, and wait for it to settle for 50ms
                         var stat = await wait_on(require('fs').promises.stat(fullpath, { bigint: true }))
                         if (self.ac.signal.aborted) return
+                        while (true) {
+                            var text = await wait_on(require('fs').promises.readFile(
+                                fullpath, { encoding: 'utf8' }))
+                            if (self.ac.signal.aborted) return
+
+                            await wait_on(new Promise(done => setTimeout(done, file_settle_ms)))
+                            if (self.ac.signal.aborted) return
+
+                            var stat_after = await wait_on(require('fs').promises.stat(fullpath, { bigint: true }))
+                            if (self.ac.signal.aborted) return
+
+                            // If it didn't change, it has settled, and we read
+                            // a whole save
+                            var unchanged = stat_after.size === stat.size
+                                            && stat_after.mtimeNs === stat.mtimeNs
+                            if (unchanged) break
+
+                            // Otherwise it was still being saved, so read it again
+                            stat = stat_after
+                        }
 
                         var patches = diff(self.file_last_text, text)
                         if (patches.length) {
