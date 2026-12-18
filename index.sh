@@ -63,7 +63,7 @@ if [ "$1" = "editing" ]; then
     HASH=$(calculate_sha256)
     
     # Make HTTP request
-    RESPONSE=$(curl -s -f "http://localhost:${PORT}/.braidfs/get_version/$(urlencode "$FILENAME")/$(urlencode "$HASH")")
+    RESPONSE=$(curl -s -f --max-time 5 "http://localhost:${PORT}/.braidfs/get_version/$(urlencode "$FILENAME")/$(urlencode "$HASH")")
     CURL_EXIT_CODE=$?
     echo "$RESPONSE"
     exit $CURL_EXIT_CODE
@@ -79,7 +79,7 @@ elif [ "$1" = "edited" ]; then
     PARENT_VERSION="$3"
     
     # Make HTTP request (getting body from stdin)
-    curl -s -X PUT --data-binary @- "http://localhost:${PORT}/.braidfs/set_version/$(urlencode "$FILENAME")/$(urlencode "$PARENT_VERSION")"
+    curl -s --fail-with-body -X PUT --data-binary @- "http://localhost:${PORT}/.braidfs/set_version/$(urlencode "$FILENAME")/$(urlencode "$PARENT_VERSION")"
 
 # For all other commands, pass through to the Node.js script
 else

@@ -206,16 +206,29 @@ async function main() {
                 var patches = diff(parent_text, text)
 
                 if (patches.length) {
-                    console.log(`plugin edited ${path}`)
+                    // The editor may send us the same edit twice, as when it
+                    // saves again after missing our reply.  Apply it only
+                    // once, or the text it inserts would appear twice.
+                    var edit = JSON.stringify(parents) + ' ' + sha256(text)
+                    if (edit !== sync.last_plugin_edit) {
+                        sync.last_plugin_edit = edit
+                        console.log(`plugin edited ${path}`)
 
-                    sync.local_edit_counter += patches_to_code_points(patches, parent_text)
-                    var version = [sync.peer + "-" + (sync.local_edit_counter - 1)]
-                    await braid_text.put(sync.url, { version, parents, patches, merge_type: 'dt' })
+                        sync.local_edit_counter += patches_to_code_points(patches, parent_text)
+                        var version = [sync.peer + "-" + (sync.local_edit_counter - 1)]
+                        try {
+                            await braid_text.put(sync.url, { version, parents, patches, merge_type: 'dt' })
+                        } catch (e) {
+                            // The edit didn't apply, so let the editor try again
+                            sync.last_plugin_edit = null
+                            throw e
+                        }
 
-                    // DEBUGGING HACK ID: L04LPFHQ1M -- INVESTIGATING DISCONNECTS
-                    require('fs').appendFileSync(investigating_disconnects_log,
-                                                 `${Date.now()}:${sync.url} -- plugin edited `
-                                                 + `(${sync.investigating_disconnects_thinks_connected})\n`)
+                        // DEBUGGING HACK ID: L04LPFHQ1M -- INVESTIGATING DISCONNECTS
+                        require('fs').appendFileSync(investigating_disconnects_log,
+                                                     `${Date.now()}:${sync.url} -- plugin edited `
+                                                     + `(${sync.investigating_disconnects_thinks_connected})\n`)
+                    }
 
                     // may be able to do this more efficiently.. we want to
                     // make sure we're capturing a file write that is after

@@ -260,6 +260,18 @@ void (async () => {
     var serverContent = await response.text();
     if (newContent !== serverContent) return fail('server z content not what we wanted')
 
+    // Save the same edit twice, as an editor does when it saves again after
+    // missing braidfs's reply.  The text it inserts must appear only once.
+    var parentVersion = (await spawnBashCommand('editing', [zFilePath], newContent)).output
+    var savedTwiceContent = newContent + ' This was saved twice.'
+    await spawnBashCommand('edited', [zFilePath, parentVersion], savedTwiceContent)
+    await spawnBashCommand('edited', [zFilePath, parentVersion], savedTwiceContent)
+    if (fs.readFileSync(zFilePath, 'utf8') !== savedTwiceContent)
+        return fail('an edit saved twice was applied twice')
+    await until(async () => await braid_text.get('/z') === savedTwiceContent)
+    if (await braid_text.get('/z') !== savedTwiceContent)
+        return fail('server z content not what was saved twice')
+
     // Save z the way Emacs saves a file: empty it, then write the new text a
     // moment later.  The server must never get the empty file.
     var server_got_empty_file = false

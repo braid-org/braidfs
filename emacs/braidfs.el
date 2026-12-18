@@ -1,46 +1,61 @@
+;;; braidfs.el --- Collaborative editing over braidfs  -*- lexical-binding: t -*-
+
 (provide 'braidfs)
+(require 'filenotify)
 
-(require 'benchmark)
-
-(defun find-executable (executable)
-  (let* ((extra-paths (shell-command-to-string 
-                       (format "%s -c 'echo $PATH'" (or (getenv "SHELL") "/bin/sh"))))
-         (exec-path (append (split-string extra-paths ":") exec-path)))
-    (executable-find executable)))
+;; braidfs collab mode lets you edit files in ~/http while other people
+;; edit them too.  Saving a buffer merges your edits with everyone else's,
+;; through the braidfs daemon, and then loads the merged text.
+;;
+;; Whenever we read a file, we ask the daemon which version its text is.
+;; When you save, we send that version with your text, and the daemon
+;; merges the edits you made since then with everyone else's.
 
 ;; You can customize this with M-x customize-variable RET braidfs-binary-location
-(defcustom braidfs-node-location (find-executable "node")
-  "Location for bin/node on your filesystem"
-  :type 'string
+(defcustom braidfs-binary-location nil
+  "Location of bin/braidfs on your filesystem, or nil to look for it on
+the PATH that your shell sets up."
+  :type '(choice (const nil) string)
   :group 'braidfs)
 
-(defcustom braidfs-binary-location (find-executable "braidfs")
-  "Location for bin/braidfs on your filesystem"
-  :type 'string
-  :group 'braidfs)
+(defvar braidfs--cached-shell-path nil)
+
+(defun braidfs--shell-path (&optional refresh)
+  "Return the PATH that your shell sets up, which is where version
+managers like nvm put braidfs and node.  Emacs often runs without it,
+as when it starts as a daemon."
+  (when (or refresh (not braidfs--cached-shell-path))
+    ;; Ask an interactive shell, since that's what reads ~/.bashrc
+    (setq braidfs--cached-shell-path
+          (with-temp-buffer
+            (call-process (or (getenv "SHELL") "/bin/sh") nil '(t nil) nil
+                          "-ic" "echo $PATH")
+            ;; Take the last line, after anything the shell's startup printed
+            (car (last (split-string (buffer-string) "\n" t))))))
+  (or braidfs--cached-shell-path (getenv "PATH")))
+
+(defun braidfs--process-environment ()
+  "Return the environment to run braidfs in, with your shell's PATH, so
+that braidfs can find node."
+  (cons (concat "PATH=" (braidfs--shell-path)) process-environment))
 
 (defun braidfs-binary ()
-  "Return the path to the `braidfs' executable, or nil if not found.
-Uses `braidfs-binary-location' if it is set, otherwise searches the
-PATH and caches the result."
+  "Return the path to the `braidfs' executable, or nil if not found."
   (or braidfs-binary-location
-      (setq braidfs-binary-location (find-executable "braidfs"))))
+      (let ((exec-path (split-string (braidfs--shell-path) path-separator t)))
+        (executable-find "braidfs"))))
 
-(defvar-local braidfs-last-saved-version nil
-  "The version status of the file being edited with braidfs.
-Can be:
-- nil: Not tracking with braidfs
-- symbol: Process started but waiting for completion, or in error state
-- string: The version of the file before editing")
+(defvar-local braidfs-version nil
+  "The version of the text that you started editing, as the braidfs daemon
+names it.  It's nil until you start editing, or if the daemon didn't
+know the text.")
 
-(defun braidfs-editing-p ()
-  (and braidfs-last-saved-version
-    (not (eq braidfs-last-saved-version 'error))))
+(defvar-local braidfs--watch nil
+  "The file-notify watch on the buffer's file.")
 
-(defvar-local braidfs-editor-process nil
-  "Short-lived process for the async braidfs editing commands.")
+(defvar braidfs--loading-file nil
+  "Whether we're loading a file's new text into its buffer.")
 
-;; Define a predicate to check if file is in ~/http directory and doesn't contain #
 (defun braidfs-file-in-http-dir-p (&optional filename)
   "Check if FILENAME is within the ~/http directory and doesn't contain #."
   (let ((filename (or filename (buffer-file-name))))
@@ -49,138 +64,192 @@ Can be:
                           (expand-file-name filename))
          (not (string-match-p "#" filename)))))
 
-;; Function to run before changes occur
-(defun braidfs-before-change-function (begin end)
-  "Notice when the buffer is first modified"
-  (when (and (braidfs-file-in-http-dir-p)
-             ;; Only run it the first time the buffer is modified
-             (not braidfs-last-saved-version))
-    ;; (message "Starting edit on file in ~/http: %s" filename)
-    
-    ;; Mark that we're waiting for the process to complete
-    (setq braidfs-last-saved-version 'waiting)
-    
-    (let* ((program (braidfs-binary))
-           (args (list "editing" (expand-file-name (buffer-file-name))))
-           (process-buffer (generate-new-buffer " *braidfs-edit*")))
-      
-      ;; Start the async process
-      (setq braidfs-editor-process
-            (make-process
-             :name "braidfs-edit"
-             :buffer process-buffer
-             :connection-type 'pipe
-             :command (cons program args)
-             :sentinel (lambda (proc event)
-                         (when (not (process-live-p proc))
-                           (let ((exit-code (process-exit-status proc))
-                                 (output (with-current-buffer (process-buffer proc)
-                                           (buffer-string)))
-                                 (target-buffer (process-get proc 'target-buffer)))
-                             (when (buffer-live-p target-buffer)
-                               (with-current-buffer target-buffer
-                                 ;; Only update if this is still the active process
-                                 (when (eq proc braidfs-editor-process)
-                                   (setq braidfs-last-saved-version
-                                         (if (= exit-code 0)
-                                             output
-                                           (progn
-                                             (message "braidfs is not handling this file because of an error.")
-                                             'error)))))))
-                           ;; Clean up the process buffer
-                           (kill-buffer (process-buffer proc))))))
-      
-      ;; Store the target buffer as a process property
-      (process-put braidfs-editor-process 'target-buffer (current-buffer))
-      
-      ;; Send the current buffer content to the process
-      (set-process-coding-system braidfs-editor-process 'utf-8 'utf-8)
-      (process-send-string braidfs-editor-process (buffer-string))
-      (process-send-eof braidfs-editor-process))))
+(defun braidfs--collab-buffer-p ()
+  "Check whether saving this buffer will merge, because the daemon knows
+the version you started editing."
+  (and (braidfs-file-in-http-dir-p) braidfs-version))
 
-;; Function to handle saving files through the normal mechanism
-(defun braidfs-write-file-hook ()
-  "Hook that runs when saving files. Use normal save mechanism but handle braidfs files specially."
-  (if (not (braidfs-editing-p))
-      nil  ; Not handling this file, return nil to allow normal processing
-    
-    ;; Handle waiting for async process
-    (when (eq braidfs-last-saved-version 'waiting)
-      (message "Waiting for braidfs to finish processing...")
-      (while (eq braidfs-last-saved-version 'waiting)
-        (sit-for 0.03)))
-    
-    ;; Check if there was an error in the async process
-    (if (not (stringp braidfs-last-saved-version))
-        (progn
-          (message "braidfs failed to merge: saving normally")
-          nil)  ;; Return nil to allow normal save mechanism
-      
-      ;; Call "braidfs edited" with the parent version and new content
-      (let* ((program (braidfs-binary))
-             (args (list "edited"
-                         (expand-file-name (buffer-file-name))
-                         braidfs-last-saved-version))
-             (exit-code nil)
-             (buffer (current-buffer))
-             (output ""))
-        
-      ;; Run the process and capture output
-      (with-temp-buffer
-        (message
-         "`braidfs edited` took %s"
-         (car
-          (benchmark-run
-              (progn
-                (insert-buffer-substring buffer)
-                (setq exit-code
-                      (apply 'call-process-region
-                             (point-min) (point-max)
-                             program
-                             t            ; delete region
-                             (list t nil) ; output to current buffer, no stderr
-                             nil          ; don't redisplay during output
-                             args))
-                (setq output (buffer-string))
-                (message "`braidfs edited` returned: %s (exit code: %d)"
-                         (string-trim output)
-                         exit-code))))))
-        
-        ;; If the command was successful then...
-        (if (= exit-code 0)
-            (progn
-              ;; Reload the file
-              (let ((inhibit-message t))
-                (revert-buffer t t t))
-              
-              ;; Reset braidfs tracking
-              (setq braidfs-last-saved-version nil)
-              
-              ;; Return t to tell emacs that we handled saving the file
-              t)
-          ;; If command failed, return nil to allow normal save
-          nil)))))
+(defun braidfs--run-on-text (&rest args)
+  "Run braidfs with ARGS, giving it the buffer's text.  Return what it
+printed if it succeeded, or signal an error with what it printed."
+  (let ((process-environment (braidfs--process-environment))
+        (text-buffer (current-buffer)))
+    (with-temp-buffer
+      (insert (with-current-buffer text-buffer
+                (save-restriction
+                  (widen)
+                  (buffer-substring-no-properties (point-min) (point-max)))))
+      (let* ((coding-system-for-write 'utf-8)
+             (coding-system-for-read 'utf-8)
+             (exit-code (apply #'call-process-region
+                               (point-min) (point-max) (braidfs-binary)
+                               t '(t nil) nil args))
+             (output (string-trim (buffer-string))))
+        (unless (eql exit-code 0)
+          (error "%s" output))
+        output))))
 
-;; Reset the braidfs state when a file is opened
-(defun braidfs-reset-state ()
+;; This runs when a file is visited
+(defun braidfs--visit ()
+  "Start tracking a file in ~/http, and sync it if it isn't there yet."
   (when (braidfs-file-in-http-dir-p)
+    ;; Show other people's edits the moment braidfs writes them
+    (braidfs--watch-file)
+
+    ;; If you undo back to the saved text, auto-revert loads the changes
+    ;; we skipped while you were editing
+    (auto-revert-mode 1)
+
+    ;; Once the file arrives, reverting the buffer starts watching it
     (unless (file-exists-p (buffer-file-name))
-      (braidfs-sync-file (buffer-file-name)))
-    (setq braidfs-last-saved-version nil)
-    (message "Reset braidfs state for: %s" (buffer-file-name))))
+      (braidfs-sync-file (buffer-file-name)))))
+
+;; This runs after a buffer is reverted
+(defun braidfs--reverted ()
+  "Forget the version of the old text, and watch the file."
+  (when (braidfs-file-in-http-dir-p)
+    (setq braidfs-version nil)
+    (braidfs--watch-file)))
+
+(defun braidfs--watch-file ()
+  "Watch the buffer's file, to load its text each time braidfs writes it."
+  ;; A file that's still syncing may not have a directory to watch yet
+  (unless (or braidfs--watch (not (file-exists-p (buffer-file-name))))
+    (let ((buffer (current-buffer)))
+      (setq braidfs--watch
+            (file-notify-add-watch (buffer-file-name) '(change)
+                                   (lambda (_event)
+                                     (braidfs--load-file buffer))))
+      (add-hook 'kill-buffer-hook #'braidfs--unwatch-file nil t))))
+
+(defun braidfs--unwatch-file ()
+  "Stop watching the buffer's file."
+  (when braidfs--watch
+    (file-notify-rm-watch braidfs--watch)
+    (setq braidfs--watch nil)))
+
+;; This runs each time the file changes
+(defun braidfs--load-file (buffer)
+  "Load the file's new text into BUFFER, unless you're editing it."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when (and
+             ;; Leave your unsaved edits alone
+             (not (buffer-modified-p))
+             ;; Skip the changes we've already loaded
+             (not (verify-visited-file-modtime))
+             (file-exists-p (buffer-file-name)))
+        (let ((file (buffer-file-name))
+              (coding buffer-file-coding-system)
+              (new-text (generate-new-buffer " *braidfs-new-text*")))
+          (unwind-protect
+              (let ((modtime (file-attribute-modification-time
+                              (file-attributes file))))
+                ;; Read the new text
+                (with-current-buffer new-text
+                  (let ((coding-system-for-read coding))
+                    (insert-file-contents file)))
+
+                ;; Record the file's time first, so Emacs doesn't ask
+                ;; whether to edit a buffer whose file changed
+                (set-visited-file-modtime modtime)
+
+                ;; Change only the text that differs, so point and windows
+                ;; stay put.  This isn't an edit to make a lock file for,
+                ;; or to learn a version for.
+                (let ((braidfs--loading-file t)
+                      (create-lockfiles nil)
+                      (inhibit-read-only t))
+                  (save-restriction
+                    (widen)
+                    (replace-buffer-contents new-text)))
+                (set-buffer-modified-p nil)
+                (setq braidfs-version nil))
+            (kill-buffer new-text)))))))
+
+;; This runs before each change to any buffer
+(defun braidfs--before-change (_start _end)
+  "When you start editing a buffer, learn which version its text is."
+  (when (and (not braidfs-version)
+             (not braidfs--loading-file)
+             (not (buffer-modified-p))
+             (braidfs-file-in-http-dir-p))
+    ;; If the daemon doesn't know this text, we have no version
+    (setq braidfs-version
+          (ignore-errors
+            (braidfs--run-on-text "editing"
+                                  (expand-file-name (buffer-file-name)))))))
+
+;; This runs from `write-file-functions' when you save
+(defun braidfs--save ()
+  "Save the buffer by merging its edits with everyone else's.  Return t
+when it's saved, or nil to let Emacs write the file itself."
+  (when (braidfs-file-in-http-dir-p)
+    (if (not braidfs-version)
+        ;; The daemon doesn't know what this text was, so it can't merge
+        (progn
+          (message "braidfs: saving %s without merging, since the daemon didn't know its version"
+                   (buffer-file-name))
+          nil)
+
+      ;; Send the daemon our version and text, and it merges our edits
+      ;; with everyone else's, and writes the result to the file
+      (condition-case err
+          (braidfs--run-on-text "edited" (expand-file-name (buffer-file-name))
+                                braidfs-version)
+        ;; If it failed, keep the edits in the buffer, and don't save
+        (error (user-error "braidfs couldn't merge your edits, which are still in the buffer: %s"
+                           (error-message-string err))))
+
+      ;; Load the merged text
+      (let ((inhibit-message t))
+        (revert-buffer t t t))
+      (message "braidfs: synced %s" (buffer-file-name))
+
+      ;; Tell Emacs that we saved the file
+      t)))
+
+;; This runs around `save-buffer'
+(defun braidfs--before-save (original-fun &rest args)
+  "Save without asking whether to overwrite other people's changes to
+the file, since saving merges them."
+  (if (not (braidfs--collab-buffer-p))
+      (apply original-fun args)
+    (set-visited-file-modtime)
+    ;; Skip the "Saving file..." message, since we say when it's synced
+    (let ((save-silently t))
+      (apply original-fun args))))
+
+;; This runs around `ask-user-about-supersession-threat', when you start
+;; editing a buffer whose file changed after we read it
+(defun braidfs--allow-edit-of-changed-file (original-fun filename)
+  "Let you edit without asking, since saving merges the changes."
+  (unless (and (braidfs-file-in-http-dir-p)
+               ;; We learn the version of a buffer you haven't edited yet
+               ;; right after this, when the edit begins
+               (or braidfs-version (not (buffer-modified-p))))
+    (funcall original-fun filename)))
+
+(defun braidfs--url (filename)
+  "Compute the URL that braidfs syncs FILENAME in ~/http with."
+  (concat "https://" (file-relative-name filename "~/http/")))
+
+(defun braidfs--run (&rest args)
+  "Run braidfs with ARGS, and show what it printed."
+  ;; Run it from ~, since a new file's directory may not exist yet
+  (let ((default-directory (expand-file-name "~/"))
+        (process-environment (braidfs--process-environment)))
+    (with-temp-buffer
+      (apply #'call-process (braidfs-binary) nil t nil args)
+      (message "braidfs: %s" (string-trim (buffer-string))))))
 
 (defun braidfs-sync-file (&optional filename)
   (interactive)
   (setq filename (or filename (buffer-file-name)))
-  (let* ((default-directory (expand-file-name "~/"))
-         (original-buffer (current-buffer))
+  (let* ((original-buffer (current-buffer))
          (start-time (current-time))
          (timer-info (list nil)))  ; Use a list to store timer reference
-    (shell-command (concat (shell-quote-argument (braidfs-binary)) " sync "
-                           (replace-regexp-in-string "^/home/[^/]+/http/"
-                                                     "https://"
-                                                     filename)
-                           " >/dev/null 2>&1"))
+    (braidfs--run "sync" (braidfs--url filename))
     ;; We expect the file to appear soon, so check for it
     (setcar timer-info
             (run-with-timer
@@ -204,33 +273,14 @@ Can be:
 (defun braidfs-unsync-file (&optional filename)
   (interactive)
   (setq filename (or filename (buffer-file-name)))
-  (let* ((default-directory (expand-file-name "~/")))
-    (shell-command (concat (shell-quote-argument (braidfs-binary)) " unsync "
-                         (replace-regexp-in-string "^/home/[^/]+/http/"
-                                                   "https://"
-                                                   filename)))))
+  (braidfs--run "unsync" (braidfs--url filename)))
 
-(defun braidfs-post-command-hook ()
-  "Check if we did undo back to an unmodified buffer.  If so, check for reload."
-  (when (and (braidfs-editing-p)           ;; Buffer is being edited with braidfs
-             (not (buffer-modified-p))     ;; Buffer is no longer modified
-             (eq this-command 'undo))      ;; Last command was undo
-
-    ;; Reset braidfs tracking
-    (setq braidfs-last-saved-version nil)
-    ;; Reload the file to ensure sync with server
-    (let ((inhibit-message t))
-      (revert-buffer t t t))))
-
-(defun braidfs-around-save-buffer-advice (original-fun &rest args)
-  "Advice to clear file modification time before saving if using braidfs."
-  (if (braidfs-editing-p) (clear-visited-file-modtime))
-  (apply original-fun args))
-
-(defvar braidfs-previous-autorevert-value nil)
 (defun braidfs-enable-collab ()
   "Enables conflict-free collaborative editing in emacs over braidfs."
   (interactive)
+
+  ;; Read your shell's PATH again, in case you've just installed braidfs
+  (braidfs--shell-path t)
 
   (if (not (braidfs-binary))
       ;; Bail out if the `braidfs' executable can't be found, since every
@@ -242,29 +292,41 @@ Can be:
                        "then re-run M-x braidfs-enable-collab."))
 
     ;; Add hooks and advice
-    (add-hook 'before-change-functions 'braidfs-before-change-function)
-    (add-hook 'find-file-hook 'braidfs-reset-state)
-    (add-hook 'write-file-functions 'braidfs-write-file-hook)
-    (add-hook 'post-command-hook 'braidfs-post-command-hook)
-    (advice-add 'save-buffer :around #'braidfs-around-save-buffer-advice)
+    (add-hook 'find-file-hook #'braidfs--visit)
+    (add-hook 'after-revert-hook #'braidfs--reverted)
+    (add-hook 'before-change-functions #'braidfs--before-change)
+    (add-hook 'write-file-functions #'braidfs--save)
+    (advice-add 'save-buffer :around #'braidfs--before-save)
+    (advice-add 'ask-user-about-supersession-threat
+                :around #'braidfs--allow-edit-of-changed-file)
 
-    (setq braidfs-previous-autorevert-value global-auto-revert-mode)
-    (global-auto-revert-mode 1)))
+    ;; Start tracking the files that are already open
+    (dolist (buffer (buffer-list))
+      (with-current-buffer buffer
+        (when (braidfs-file-in-http-dir-p)
+          (if (buffer-modified-p)
+              ;; Its unsaved edits may have started from text we never saw
+              (setq braidfs-version nil)
+            (braidfs--visit)))))))
 
 (defun braidfs-disable-collab ()
   "Disables conflict-free collaborative editing in emacs over braidfs."
   (interactive)
 
   ;; Remove hooks and advice
-  (remove-hook 'before-change-functions 'braidfs-before-change-function)
-  (remove-hook 'find-file-hook 'braidfs-reset-state)
-  (remove-hook 'write-file-functions 'braidfs-write-file-hook)
-  (remove-hook 'post-command-hook 'braidfs-post-command-hook)
-  (advice-remove 'save-buffer #'braidfs-around-save-buffer-advice)
+  (remove-hook 'find-file-hook #'braidfs--visit)
+  (remove-hook 'after-revert-hook #'braidfs--reverted)
+  (remove-hook 'before-change-functions #'braidfs--before-change)
+  (remove-hook 'write-file-functions #'braidfs--save)
+  (advice-remove 'save-buffer #'braidfs--before-save)
+  (advice-remove 'ask-user-about-supersession-threat
+                 #'braidfs--allow-edit-of-changed-file)
 
-  (global-auto-revert-mode
-   ;; It enables if we pass nil, and disables if we pass a negative number
-   (if braidfs-previous-autorevert-value nil -1)))
+  ;; Stop watching files, and forget what we knew about them
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (braidfs--unwatch-file)
+      (setq braidfs-version nil))))
 
 
 ;; Love news feed.  Love news feed.  Love news feed.
